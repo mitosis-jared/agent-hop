@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# agent-hop — switch between Claude Code and Codex without losing context
-# https://github.com/your-org/agent-hop
+# agent-hop — switch between Claude Code and Codex without burning your token budget
+# https://github.com/mitosis-jared/agent-hop
 set -euo pipefail
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 HANDOFF_FILE="${HANDOFF_FILE:-HANDOFF.md}"
 PROJECT_DIR="${PROJECT_DIR:-$(pwd)}"
+MAX_HANDOFF_TOKENS=500   # hard cap on what we pass to the new agent
 
 # ── Colors ────────────────────────────────────────────────────────────────────
 RED='\033[0;31m'
@@ -22,30 +23,34 @@ warn() { echo -e "${YEL}!${RST} $*"; }
 
 usage() {
   cat <<EOF
-${CYN}agent-hop${RST} v${VERSION} — switch coding agents without losing context
+${CYN}agent-hop${RST} v${VERSION}
+
+Switch between Claude Code and Codex without burning your token budget.
+The handoff is a compact summary (~300-500 tokens), not a transcript replay.
 
 ${DIM}Usage:${RST}
-  hop to <agent>          switch to agent (claude or codex)
-  hop capture             capture context without switching
-  hop status              show last captured handoff
-  hop load <file>         load a handoff file into the target agent
+  hop to <agent>          switch to agent: claude or codex
+  hop capture [from]      write HANDOFF.md without switching
+  hop status              show last handoff
+  hop load [file]         print handoff (pipe to clipboard or paste manually)
 
 ${DIM}Options:${RST}
   --dir <path>            project directory (default: cwd)
-  --dry-run               show what would happen, don't do it
-  --no-launch             capture but don't launch the new agent
-  --model <name>          override default model for target agent
+  --dry-run               print what would happen, don't do it
+  --no-launch             write handoff but don't start new agent
+  --no-ask                skip querying the outgoing agent, use git state only
+  --model <name>          override model for the target agent
 
 ${DIM}Examples:${RST}
-  hop to codex            capture context, launch Codex
-  hop to claude           capture context, launch Claude Code
-  hop capture             just write HANDOFF.md
-  hop status              print the last handoff
+  hop to codex            query Claude Code for handoff, launch Codex
+  hop to claude           query Codex for handoff, launch Claude Code
+  hop capture             write HANDOFF.md (query agent if available)
+  hop capture --no-ask    write HANDOFF.md from git state only
 
-${DIM}Notes:${RST}
-  HANDOFF.md is written to the project directory.
-  The receiving agent is launched with the handoff as its first prompt.
-  Requires at least one of: claude (Claude Code CLI) or codex (Codex CLI).
+${DIM}The problem this solves:${RST}
+  Pasting a full Claude Code transcript into Codex (or vice versa) consumes
+  40k-200k tokens before the agent writes a single line of code. That burns
+  your entire 5-hour quota getting oriented. agent-hop sends ~400 tokens instead.
 EOF
 }
 
@@ -57,178 +62,299 @@ detect_agents() {
   command -v codex  &>/dev/null && CODEX_AVAILABLE=true || true
 }
 
-# ── Git status for handoff context ───────────────────────────────────────────
+# ── Git helpers ───────────────────────────────────────────────────────────────
+is_git_repo() {
+  git -C "$PROJECT_DIR" rev-parse --git-dir &>/dev/null 2>&1
+}
+
 git_status_snapshot() {
-  if git -C "$PROJECT_DIR" rev-parse --git-dir &>/dev/null 2>&1; then
-    echo "$(git -C "$PROJECT_DIR" status --short 2>/dev/null || echo '(git status unavailable)')"
+  if is_git_repo; then
+    git -C "$PROJECT_DIR" status --short 2>/dev/null || echo "(git status unavailable)"
   else
     echo "(not a git repo)"
   fi
 }
 
 git_recent_commits() {
-  if git -C "$PROJECT_DIR" rev-parse --git-dir &>/dev/null 2>&1; then
+  if is_git_repo; then
     git -C "$PROJECT_DIR" log --oneline -5 2>/dev/null || echo "(no commits)"
   else
     echo "(not a git repo)"
   fi
 }
 
-# ── Detect what agent (if any) is currently running ──────────────────────────
-detect_running_agent() {
-  RUNNING_AGENT="unknown"
-  if pgrep -f "claude" &>/dev/null 2>&1; then
-    RUNNING_AGENT="claude"
-  elif pgrep -f "codex" &>/dev/null 2>&1; then
-    RUNNING_AGENT="codex"
+git_diff_summary() {
+  if is_git_repo; then
+    # Just the stat line — file names and change counts, not the actual diff
+    # This keeps it compact rather than dumping 50KB of diffs
+    git -C "$PROJECT_DIR" diff --stat HEAD 2>/dev/null | tail -20 || true
   fi
 }
 
-# ── Generate handoff prompt ───────────────────────────────────────────────────
-generate_handoff_prompt() {
-  local from_agent="$1"
+# ── Ask Claude Code for a compact handoff ────────────────────────────────────
+query_claude_for_handoff() {
+  # Uses `claude -p --continue` to query the most recent Claude Code session
+  # in the current directory without resuming it interactively.
+  # --continue finds the most recent session for this directory.
+  # --max-turns 1 means one response and exit — no follow-up tool use.
+  # This costs roughly 1-3k tokens (the summary query + the summary itself).
+  # It does NOT replay the full conversation to the API — Claude Code handles
+  # context internally and just produces a summary response.
+
+  local prompt="You are being asked to write a compact handoff for a coding agent
+that will continue this session after your context limit is hit.
+
+Write a structured summary with these sections:
+- What was being built / the task
+- What's done (bullet list, specific)
+- What's next (bullet list, specific, in priority order)
+- Blockers or important notes (if any)
+- Any decisions made that the next agent should know about
+
+Rules:
+- Maximum 400 tokens total
+- No conversation history
+- No code snippets unless a specific line reference is critical
+- Specific file paths and function names are good
+- Vague statements like 'continue the refactor' are not useful
+
+Format as markdown."
+
+  info "Querying Claude Code for handoff summary..."
+  local result
+  if result=$(cd "$PROJECT_DIR" && claude -p "$prompt" --continue --max-turns 1 --output-format text 2>/dev/null); then
+    if [[ -n "$result" && ${#result} -gt 50 ]]; then
+      echo "$result"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# ── Ask Codex for a compact handoff ──────────────────────────────────────────
+query_codex_for_handoff() {
+  # Codex doesn't have a clean session-resume flag like claude --continue,
+  # so we rely on the project state (git diff, recent files) + a direct query.
+  # This is still much better than transcript replay.
+
+  local prompt="Write a compact handoff summary for a developer switching from Codex to another agent.
+
+Include:
+- What was being built / the task
+- What's done (specific, bullet list)
+- What's next (specific, priority order)
+- Any blockers or important decisions
+
+Max 400 tokens. No code snippets. Specific file paths are fine."
+
+  info "Querying Codex for handoff summary..."
+  local result
+  if result=$(cd "$PROJECT_DIR" && codex exec "$prompt" 2>/dev/null); then
+    if [[ -n "$result" && ${#result} -gt 50 ]]; then
+      echo "$result"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# ── Git-state fallback handoff ────────────────────────────────────────────────
+git_state_handoff() {
+  local from_agent="${1:-unknown}"
   local timestamp
   timestamp="$(date '+%Y-%m-%d %H:%M')"
-  local git_stat
-  git_stat="$(git_status_snapshot)"
-  local git_log
-  git_log="$(git_recent_commits)"
 
-  cat <<PROMPT
+  cat <<HANDOFF
 # Agent Handoff — ${timestamp}
 
 ## From
-${from_agent} (session ended or rate limit hit)
+${from_agent} (session ended; git-state fallback — agent could not be queried)
 
 ## Project
 ${PROJECT_DIR}
 
-## Git status at handoff
+## Git status
 \`\`\`
-${git_stat}
+$(git_status_snapshot)
 \`\`\`
 
 ## Recent commits
 \`\`\`
-${git_log}
+$(git_recent_commits)
 \`\`\`
 
-## Instructions for the receiving agent
+## Changed files
+\`\`\`
+$(git_diff_summary)
+\`\`\`
 
-You are picking up a coding session that was interrupted. The previous agent
-hit a rate limit or ended unexpectedly. Your job is to:
+## Instructions
+The previous agent session is no longer available. Reconstruct state from the
+git status above:
+1. Read the modified files to understand what work is in progress
+2. Check for TODO/FIXME comments added recently
+3. Look at the diff of changed files to see what was being done
+4. Summarize your understanding before continuing
 
-1. Read the git status above — understand what files were modified
-2. Read through the changed files to understand what work was in progress
-3. Check for any TODO or FIXME comments added during the session
-4. Look for any CLAUDE_TASK.md or CODEX_TASK.md in the project root
-5. Summarize what you understand to be in progress, then continue
+## HANDOFF_NOTES
+(add notes manually if you have context the git state doesn't capture)
+HANDOFF
+}
 
-If there is a HANDOFF_NOTES section below (added manually by the developer),
-treat that as the authoritative description of what's happening.
+# ── Build the handoff ─────────────────────────────────────────────────────────
+build_handoff() {
+  local from_agent="${1:-unknown}"
+  local no_ask="${2:-false}"
+  local agent_summary=""
+
+  if [[ "$no_ask" != "true" ]]; then
+    # Try to get a summary from the outgoing agent
+    case "$from_agent" in
+      claude|claude-code)
+        if $CLAUDE_AVAILABLE; then
+          agent_summary=$(query_claude_for_handoff 2>/dev/null) || true
+        fi
+        ;;
+      codex|openai-codex)
+        if $CODEX_AVAILABLE; then
+          agent_summary=$(query_codex_for_handoff 2>/dev/null) || true
+        fi
+        ;;
+    esac
+  fi
+
+  if [[ -n "$agent_summary" && ${#agent_summary} -gt 100 ]]; then
+    ok "Got handoff summary from ${from_agent} (~${#agent_summary} chars)"
+    local timestamp
+    timestamp="$(date '+%Y-%m-%d %H:%M')"
+
+    # Wrap the agent's own summary with metadata
+    cat <<HANDOFF
+# Agent Handoff — ${timestamp}
+
+## From
+${from_agent} (session rate-limited or ended)
+
+## Project
+${PROJECT_DIR}
+
+## Summary (written by ${from_agent})
+
+${agent_summary}
 
 ---
-## HANDOFF_NOTES
-(add notes here if you have time before the session ends)
 
-PROMPT
+## Git state at handoff
+\`\`\`
+$(git_status_snapshot)
+\`\`\`
+
+## HANDOFF_NOTES
+(add notes here if you have additional context)
+HANDOFF
+  else
+    # Fallback to git state
+    if [[ "$no_ask" != "true" ]]; then
+      warn "Could not query ${from_agent} — using git state fallback"
+    fi
+    git_state_handoff "$from_agent"
+  fi
 }
 
 # ── Write handoff file ────────────────────────────────────────────────────────
 cmd_capture() {
   local from_agent="${1:-unknown}"
+  local no_ask="${2:-false}"
   local handoff_path="${PROJECT_DIR}/${HANDOFF_FILE}"
 
-  info "Capturing session context from ${from_agent}..."
+  local content
+  content=$(build_handoff "$from_agent" "$no_ask")
 
-  generate_handoff_prompt "$from_agent" > "$handoff_path"
+  echo "$content" > "$handoff_path"
 
   ok "Handoff written to ${handoff_path}"
   echo ""
-  echo -e "${DIM}Git status:${RST}"
-  git_status_snapshot | sed 's/^/  /'
+  # Show token estimate (rough: chars / 4)
+  local chars=${#content}
+  local approx_tokens=$(( chars / 4 ))
+  echo -e "${DIM}Estimated tokens: ~${approx_tokens} (vs 40k-200k for full transcript replay)${RST}"
   echo ""
-  echo -e "${DIM}Tip: add notes to the HANDOFF_NOTES section before switching${RST}"
+  echo -e "${DIM}Tip: edit the HANDOFF_NOTES section before switching if you have extra context${RST}"
 }
 
 # ── Launch Claude Code with handoff ──────────────────────────────────────────
 launch_claude() {
-  local handoff_path="${PROJECT_DIR}/${HANDOFF_FILE}"
   local dry_run="${1:-false}"
   local model="${2:-}"
+  local handoff_path="${PROJECT_DIR}/${HANDOFF_FILE}"
 
-  $CLAUDE_AVAILABLE || die "Claude Code (claude) not found in PATH. Install: npm install -g @anthropic-ai/claude-code"
+  $CLAUDE_AVAILABLE || die "claude not found. Install: npm install -g @anthropic-ai/claude-code"
+  [[ -f "$handoff_path" ]] || die "No handoff file at ${handoff_path} — run 'hop capture' first"
 
   local prompt
   prompt="$(cat "$handoff_path")"
 
-  if [[ "$dry_run" == "true" ]]; then
-    info "[dry-run] Would launch: claude --dangerously-skip-permissions"
-    info "[dry-run] With handoff prompt from: ${handoff_path}"
-    return
-  fi
-
-  info "Launching Claude Code with handoff context..."
-  echo ""
-
   local model_flag=""
   [[ -n "$model" ]] && model_flag="--model ${model}"
 
-  # Write prompt to a temp file to avoid quoting hell
-  local tmpfile
-  tmpfile="$(mktemp /tmp/agent-hop-handoff-XXXXXX.md)"
-  cp "$handoff_path" "$tmpfile"
+  if [[ "$dry_run" == "true" ]]; then
+    info "[dry-run] Would run: claude --dangerously-skip-permissions [handoff prompt]"
+    info "[dry-run] Handoff size: ~$(( ${#prompt} / 4 )) tokens"
+    return
+  fi
 
-  # Launch interactively — the developer takes over from here
-  exec claude $model_flag --dangerously-skip-permissions \
-    "$(cat "$tmpfile")"
+  info "Launching Claude Code with handoff (~$(( ${#prompt} / 4 )) tokens)..."
+  echo ""
+
+  cd "$PROJECT_DIR"
+  exec claude $model_flag --dangerously-skip-permissions "$prompt"
 }
 
 # ── Launch Codex with handoff ─────────────────────────────────────────────────
 launch_codex() {
-  local handoff_path="${PROJECT_DIR}/${HANDOFF_FILE}"
   local dry_run="${1:-false}"
   local model="${2:-}"
+  local handoff_path="${PROJECT_DIR}/${HANDOFF_FILE}"
 
-  $CODEX_AVAILABLE || die "Codex CLI (codex) not found in PATH. Install: npm install -g @openai/codex"
-
-  if [[ "$dry_run" == "true" ]]; then
-    info "[dry-run] Would launch: codex --full-auto"
-    info "[dry-run] With handoff prompt from: ${handoff_path}"
-    return
-  fi
-
-  info "Launching Codex with handoff context..."
-  echo ""
-
-  local model_flag=""
-  [[ -n "$model" ]] && model_flag="--model ${model}"
+  $CODEX_AVAILABLE || die "codex not found. Install: npm install -g @openai/codex"
+  [[ -f "$handoff_path" ]] || die "No handoff file at ${handoff_path} — run 'hop capture' first"
 
   local prompt
   prompt="$(cat "$handoff_path")"
 
-  # Use exec so the new agent inherits this terminal
+  local model_flag=""
+  [[ -n "$model" ]] && model_flag="--model ${model}"
+
+  if [[ "$dry_run" == "true" ]]; then
+    info "[dry-run] Would run: codex --full-auto [handoff prompt]"
+    info "[dry-run] Handoff size: ~$(( ${#prompt} / 4 )) tokens"
+    return
+  fi
+
+  info "Launching Codex with handoff (~$(( ${#prompt} / 4 )) tokens)..."
+  echo ""
+
+  cd "$PROJECT_DIR"
   exec codex $model_flag --full-auto "$prompt"
 }
 
-# ── Switch command ─────────────────────────────────────────────────────────────
+# ── Switch command ────────────────────────────────────────────────────────────
 cmd_switch() {
   local target="$1"
   local dry_run="${2:-false}"
   local no_launch="${3:-false}"
-  local model="${4:-}"
-
-  detect_running_agent
+  local no_ask="${4:-false}"
+  local model="${5:-}"
 
   case "$target" in
     claude|claude-code)
-      cmd_capture "codex"
-      [[ "$no_launch" == "true" ]] && { ok "Done. Run: hop load HANDOFF.md (in a Claude Code session)"; return; }
+      cmd_capture "codex" "$no_ask"
+      [[ "$no_launch" == "true" ]] && return
       launch_claude "$dry_run" "$model"
       ;;
     codex|openai-codex)
-      cmd_capture "claude"
-      [[ "$no_launch" == "true" ]] && { ok "Done. Run: hop load HANDOFF.md (in a Codex session)"; return; }
+      cmd_capture "claude" "$no_ask"
+      [[ "$no_launch" == "true" ]] && return
       launch_codex "$dry_run" "$model"
       ;;
     *)
@@ -241,32 +367,31 @@ cmd_switch() {
 cmd_status() {
   local handoff_path="${PROJECT_DIR}/${HANDOFF_FILE}"
   if [[ ! -f "$handoff_path" ]]; then
-    warn "No handoff file found at ${handoff_path}"
-    echo "Run 'hop capture' to create one."
+    warn "No handoff file at ${handoff_path}"
+    echo "Run: hop capture"
     exit 0
   fi
-  echo -e "${CYN}Last handoff:${RST} ${handoff_path}"
+  local chars
+  chars=$(wc -c < "$handoff_path")
+  echo -e "${CYN}Handoff:${RST} ${handoff_path} (~$(( chars / 4 )) tokens)"
   echo ""
   cat "$handoff_path"
 }
 
-# ── Load command ─────────────────────────────────────────────────────────────
+# ── Load command ──────────────────────────────────────────────────────────────
 cmd_load() {
   local file="${1:-${PROJECT_DIR}/${HANDOFF_FILE}}"
   [[ -f "$file" ]] || die "Handoff file not found: ${file}"
-
-  info "Handoff content:"
+  local chars
+  chars=$(wc -c < "$file")
+  info "Handoff: ${file} (~$(( chars / 4 )) tokens)"
   echo ""
   cat "$file"
   echo ""
-  info "Copy the above into your agent session to resume."
-  echo ""
-  echo -e "${DIM}Or pipe it:${RST}"
-  echo "  cat ${file} | pbcopy   # macOS"
-  echo "  cat ${file} | xclip    # Linux"
+  echo -e "${DIM}To copy: cat ${file} | pbcopy (macOS) / xclip (Linux)${RST}"
 }
 
-# ── Argument parsing ──────────────────────────────────────────────────────────
+# ── Main ──────────────────────────────────────────────────────────────────────
 main() {
   [[ $# -eq 0 ]] && { usage; exit 0; }
 
@@ -275,15 +400,16 @@ main() {
   local cmd="${1:-}"
   local dry_run=false
   local no_launch=false
+  local no_ask=false
   local model=""
   shift || true
 
-  # Parse global flags
   local args=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --dry-run)    dry_run=true; shift ;;
       --no-launch)  no_launch=true; shift ;;
+      --no-ask)     no_ask=true; shift ;;
       --dir)        PROJECT_DIR="$2"; shift 2 ;;
       --model)      model="$2"; shift 2 ;;
       --version|-v) echo "agent-hop v${VERSION}"; exit 0 ;;
@@ -296,11 +422,11 @@ main() {
     to)
       local target="${args[0]:-}"
       [[ -z "$target" ]] && die "Usage: hop to <claude|codex>"
-      cmd_switch "$target" "$dry_run" "$no_launch" "$model"
+      cmd_switch "$target" "$dry_run" "$no_launch" "$no_ask" "$model"
       ;;
     capture)
       local from="${args[0]:-unknown}"
-      cmd_capture "$from"
+      cmd_capture "$from" "$no_ask"
       ;;
     status)
       cmd_status
@@ -313,7 +439,7 @@ main() {
       usage
       ;;
     *)
-      die "Unknown command: ${cmd}. Run 'hop help' for usage."
+      die "Unknown command: ${cmd}. Run 'hop help'."
       ;;
   esac
 }

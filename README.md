@@ -2,195 +2,223 @@
 
 > When Dario rate-limits you into oblivion, you hop.
 
-Switch between Claude Code and OpenAI Codex without losing your mind (or your context) mid-session.
+Switch between Claude Code and OpenAI Codex without burning your entire token budget in the process.
 
 ---
 
-## The Problem
+## The Real Problem
 
-You're deep into a refactor. Three hours in. Claude Code has read half your codebase, built a mental model of your architecture, drafted a plan, written 60% of the code. Then:
+You're deep into a session. Claude Code hits its 5-hour limit. You open Codex and paste your project context. Codex tries to be helpful — it reads your entire Claude Code conversation history, processes every turn, and 20 minutes later you've burned Codex's whole quota just getting it oriented.
 
-```
-Claude AI usage limit reached. Your limit will reset at 5:00 AM.
-```
+You switched to avoid losing progress. You lost it anyway.
 
-Congrats. You can either stare at the ceiling until 5am, or you can **hop**.
+**The root cause:** these agents are trained to consume context. If you give them a transcript, they read the transcript. A 3-hour Claude Code session generates enough tokens to exhaust Codex before it writes a single line of code.
 
-The same thing happens in reverse. Codex runs out of API quota. Claude's limits reset. You want to pick up where you left off without pasting your entire transcript into a new session like it's 2022.
+**The fix:** don't give them the transcript. Give them a structured summary — what was being built, what's done, what's next, any blockers. That's 200-400 tokens, not 80,000.
 
-This repo gives you tools to do that cleanly.
+That's what `agent-hop` does.
 
 ---
 
-## What's in here
+## How it works
 
 ```
-agent-hop/
-  hop           # CLI: capture context from one agent, hand it to another
-  skills/
-    claude-code-for-codex/SKILL.md   # Hermes skill — use in Codex sessions
-    codex-for-claude/SKILL.md        # Hermes skill — use in Claude Code sessions
-  README.md
+hop to codex
 ```
 
-### `hop` — the CLI
+That one command:
 
-```bash
-# Capture current session context and switch to Codex
-./hop to codex
+1. Asks your current agent (Claude Code) to write its own compact handoff — it knows what it was doing better than any script does
+2. Writes a structured `HANDOFF.md` to your project directory (typically 200-400 tokens)
+3. Launches Codex with **only that handoff** as its starting context, not the conversation history
+4. Codex reads 400 tokens, understands the state, and starts contributing in under a minute
 
-# Capture and switch to Claude Code
-./hop to claude
-
-# Just capture context (no switch)
-./hop capture
-
-# Show what was captured last
-./hop status
-```
-
-The script:
-1. Finds your active session (Claude Code or Codex)
-2. Extracts a compact handoff summary: what was being worked on, what's done, what's next, any blockers
-3. Writes a `HANDOFF.md` into your working directory
-4. Optionally launches the target agent with the handoff pre-loaded
-
-### Hermes Skills
-
-If you use [Hermes Agent](https://github.com/NousResearch/hermes-agent), drop the skills into `~/.hermes/skills/` and Hermes will automatically load the right one depending on which agent you're running.
-
-Install:
-```bash
-# From the repo root
-cp -r skills/claude-code-for-codex ~/.hermes/skills/
-cp -r skills/codex-for-claude ~/.hermes/skills/
-```
-
-Or install via the Hermes skill hub (once published):
-```
-hermes skills install claude-code-for-codex
-hermes skills install codex-for-claude
-```
+Same thing in reverse: `hop to claude`
 
 ---
 
-## Quickstart
+## Install
 
 ```bash
-git clone https://github.com/your-org/agent-hop
+git clone https://github.com/mitosis-jared/agent-hop
 cd agent-hop
 chmod +x hop
 
-# While in a project directory mid-session:
-./hop to codex
+# Put it somewhere on your PATH, or just call it from your project:
+sudo cp hop /usr/local/bin/hop
+# or
+export PATH="$PATH:$(pwd)"
 ```
 
-That's it. Codex launches with a pre-loaded handoff prompt.
+**Requirements:**
+- bash (macOS, Linux, WSL)
+- At least one of: [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) (`npm i -g @anthropic-ai/claude-code`) or [Codex CLI](https://github.com/openai/codex) (`npm i -g @openai/codex`)
+- git (for context snapshot)
 
 ---
 
-## How the handoff works
+## Usage
 
-`agent-hop` generates a `HANDOFF.md` that looks like this:
+```bash
+# Switching from Claude Code to Codex
+hop to codex
+
+# Switching from Codex to Claude Code
+hop to claude
+
+# Just write the handoff without switching (useful if you want to review it first)
+hop capture
+
+# See what was captured
+hop status
+
+# Load a specific handoff into your next session
+hop load path/to/HANDOFF.md
+```
+
+### Flags
+
+```
+--dir <path>      project directory (default: cwd)
+--dry-run         show what would happen, don't do it
+--no-launch       write the handoff but don't start the new agent
+--model <name>    override the default model for the target agent
+--no-ask          don't try to query the outgoing agent, just use git state
+```
+
+---
+
+## What's in the handoff
+
+`HANDOFF.md` looks like this (written by the outgoing agent, or by `--no-ask` git fallback):
 
 ```markdown
-# Agent Handoff — [timestamp]
+# Agent Handoff — 2026-09-21 14:32
 
 ## From
-Claude Code (session hit rate limit)
+Claude Code (rate limit hit)
 
 ## Project
 /Users/you/myproject
 
-## What was happening
-Refactoring the auth module to use JWT. About 60% done.
+## What was in progress
+Refactoring auth to use JWT. About 60% done.
 
 ## What's done
 - Removed session-based auth from src/auth.py
-- Added JWT signing in src/auth/jwt.py
-- Updated middleware to validate JWT on incoming requests
+- JWT signing implemented in src/auth/jwt.py
+- Middleware updated to validate JWT on requests
 
 ## What's next
-- Update tests in tests/test_auth.py (they still reference the old session API)
-- Update the /logout endpoint (currently a no-op)
-- Wire up token refresh logic in src/auth/refresh.py
+- Update tests in tests/test_auth.py (still reference old session API)
+- Fix /logout endpoint (currently a no-op)
+- Wire token refresh in src/auth/refresh.py
 
-## Blockers / notes
-- The SECRET_KEY env var needs to be set before tests pass
-- There's a TODO in jwt.py line 47 about key rotation — skip for now
+## Notes
+- SECRET_KEY env var needs to be set before tests pass
+- Skip key rotation for now (TODO in jwt.py:47)
 
-## Git status at handoff
+## Git state
 M  src/auth.py
 A  src/auth/jwt.py
 M  src/middleware.py
 ?? src/auth/refresh.py
 ```
 
-The receiving agent loads this file as its first message and picks up from there.
+That's it. No conversation history. No tool call logs. No thinking tokens. The incoming agent reads ~350 tokens and starts working.
 
 ---
 
-## CLI usage
+## Token budget comparison
 
+| Approach | Tokens consumed by receiving agent before first useful output |
+|----------|--------------------------------------------------------------|
+| Paste full transcript | 40,000 – 200,000+ (burns hours of quota) |
+| Paste git diff | 5,000 – 30,000 (still wasteful for large changes) |
+| agent-hop handoff | **200 – 500** |
+
+The difference is roughly 100-400x. On a 5-hour Codex limit, that's the difference between having 10 minutes left and having 4 hours and 55 minutes left.
+
+---
+
+## The "ask the agent" mode
+
+By default, `hop capture` asks the outgoing agent to write the handoff itself using a non-interactive one-shot query:
+
+```bash
+# Claude Code
+claude -p "Write a compact handoff for a coding agent that will continue this session.
+Format: what was being built, what's done, what's next, any blockers or important notes.
+Max 400 tokens. No conversation history. Just the facts." --continue --max-turns 1
+
+# Codex
+codex exec "Write a compact handoff summary: what we were building, what's done,
+what's next, any blockers. Max 400 tokens."
 ```
-hop [command] [options]
 
-Commands:
-  to <agent>      Switch to agent (claude or codex)
-  capture         Capture context without switching
-  status          Show last captured handoff
-  load <file>     Load a specific handoff file into the target agent
+This is better than parsing git diffs because the agent knows its own context — what decisions were made, what was deliberately skipped, what the current approach is.
 
-Options:
-  --dir <path>    Project directory (default: current)
-  --dry-run       Show what would happen without doing it
-  --no-launch     Capture context but don't launch the new agent
-  --model <name>  Override the default model for the target agent
+If the agent session has already expired and can't be queried, `hop` falls back to git state automatically.
+
+Use `--no-ask` to always use the git fallback.
+
+---
+
+## Hermes Agent integration
+
+If you use [Hermes Agent](https://github.com/NousResearch/hermes-agent) as your orchestration layer, the repo includes two skills that teach Hermes how to do this natively:
+
+```bash
+# Install the skills
+cp -r skills/* ~/.hermes/skills/
+
+# Or (once published to the skill hub)
+hermes skills install claude-code-for-codex
+hermes skills install codex-for-claude
 ```
 
----
-
-## Requirements
-
-- bash (macOS, Linux, WSL)
-- At least one of: [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) or [Codex CLI](https://github.com/openai/codex)
-- git (for the status snapshot in handoffs)
-
-Optional but nice:
-- [Hermes Agent](https://github.com/NousResearch/hermes-agent) — if you want the skills and orchestration layer
-- tmux — for session management when both agents are running
+The skills give Hermes the same handoff discipline — compact context, no transcript replay — when it's orchestrating agent switches on your behalf.
 
 ---
 
-## Why this exists
+## FAQ
 
-Claude Code is excellent. Codex is excellent. They hit rate limits. The limits are per-subscription, staggered differently, and often they won't both be exhausted at the same time.
+**Why not just use `/compact` in Claude Code before switching?**
 
-If you work for more than a few hours on a non-trivial task, you will hit a limit. When that happens, the current workflow is:
-1. Stare at the error
-2. Open a new session with the other agent
-3. Try to reconstruct what you were doing from memory or by re-reading the codebase
-4. Lose 20-40 minutes of productive context re-establishment
-5. Make different decisions the second agent wouldn't have made with full context
+`/compact` reduces the in-session context but doesn't export it in a format the other agent can use. You'd still be pasting something big and hoping for the best.
 
-This fixes that. The handoff is explicit, structured, and complete enough that the receiving agent can start contributing in under a minute.
+**Why not use the `--continue` flag to resume the same session later?**
+
+`--continue` only works within the same agent. It doesn't cross the Claude/Codex boundary. And it requires the session to still be accessible, which it isn't if the limit has fully reset on a new day.
+
+**What if both agents are rate-limited at the same time?**
+
+Skill issue. Set your alarm for 5am.
+
+**Does this work with other agents (Gemini CLI, OpenCode, etc.)?**
+
+The handoff format is plain markdown and works with anything that reads text. The `to` command currently only launches Claude Code and Codex automatically, but the `hop capture` + `hop load` workflow works manually with any agent.
+
+**Will the handoff ever be wrong?**
+
+The outgoing agent summarizes its own context, so it can omit things it didn't explicitly know. In practice, it's much more accurate than a human trying to reconstruct state from memory. If you have time before the session ends, add notes to the `HANDOFF_NOTES` section of HANDOFF.md before running `hop`.
 
 ---
 
 ## Philosophy
 
-Context is the product. When you're deep in a session with a coding agent, the shared understanding you've built is worth more than the code that was written. That understanding lives in the conversation history. `agent-hop` extracts the signal and preserves it across the agent boundary.
+Context is the product. When you're deep in a session with a coding agent, the shared understanding you've built is worth more than the code that was written. The problem is that understanding lives in a format (conversation history) that's catastrophically expensive to transfer between agents.
 
-Neither Anthropic nor OpenAI makes this easy on purpose — their incentive is to get you to wait for their limits to reset rather than switch. This tool is a polite refusal to do that.
+`agent-hop` converts that understanding into a format that's cheap to transfer: a plain text summary, written by the outgoing agent, consumed as a first message by the incoming agent. No history replay. No token waste. Just continuity.
 
 ---
 
 ## Contributing
 
-PRs welcome. Particularly interested in:
+PRs welcome. Most wanted:
 - Support for other agents (Gemini CLI, OpenCode, etc.)
-- Smarter context summarization (currently a simple template; could use the outgoing agent's own summarization)
-- IDE integrations (VS Code command palette, etc.)
+- Better handoff quality via structured prompts tuned per-agent
+- VS Code / Cursor extension
 - Windows/PowerShell support
 
 ---
