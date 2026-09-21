@@ -53,8 +53,8 @@ EOF
 detect_agents() {
   CLAUDE_AVAILABLE=false
   CODEX_AVAILABLE=false
-  command -v claude &>/dev/null && CLAUDE_AVAILABLE=true
-  command -v codex  &>/dev/null && CODEX_AVAILABLE=true
+  command -v claude &>/dev/null && CLAUDE_AVAILABLE=true || true
+  command -v codex  &>/dev/null && CODEX_AVAILABLE=true || true
 }
 
 # ── Git status for handoff context ───────────────────────────────────────────
