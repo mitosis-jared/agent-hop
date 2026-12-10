@@ -2,7 +2,7 @@
 
 > When Dario rate-limits you into oblivion, you hop.
 
-Switch between Claude Code and OpenAI Codex without burning your entire token budget in the process.
+Switch between Claude Code, OpenAI Codex, and Antigravity CLI (`agy`) without burning your entire token budget in the process.
 
 ---
 
@@ -33,7 +33,7 @@ That one command:
 3. Launches Codex with **only that handoff** as its starting context, not the conversation history
 4. Codex reads 400 tokens, understands the state, and starts contributing in under a minute
 
-Same thing in reverse: `hop to claude`
+Same thing in reverse: `hop to claude`, or hop to Antigravity CLI with `hop to agy` (alias: `hop to antigravity`).
 
 ---
 
@@ -52,7 +52,7 @@ export PATH="$PATH:$(pwd)"
 
 **Requirements:**
 - bash (macOS, Linux, WSL)
-- At least one of: [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) (`npm i -g @anthropic-ai/claude-code`) or [Codex CLI](https://github.com/openai/codex) (`npm i -g @openai/codex`)
+- At least one of: [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) (`npm i -g @anthropic-ai/claude-code`), [Codex CLI](https://github.com/openai/codex) (`npm i -g @openai/codex`), or Antigravity CLI (`agy`)
 - git (for context snapshot)
 
 ---
@@ -66,8 +66,13 @@ hop to codex
 # Switching from Codex to Claude Code
 hop to claude
 
+# Switching to Antigravity CLI (alias: antigravity)
+hop to agy
+hop to antigravity
+
 # Just write the handoff without switching (useful if you want to review it first)
 hop capture
+hop capture agy
 
 # See what was captured
 hop status
@@ -154,6 +159,10 @@ Max 400 tokens. No conversation history. Just the facts." --continue --max-turns
 # Codex
 codex exec "Write a compact handoff summary: what we were building, what's done,
 what's next, any blockers. Max 400 tokens."
+
+# Antigravity CLI (agy)
+agy -p "Write a compact handoff summary: what we were building, what's done,
+what's next, any blockers. Max 400 tokens."
 ```
 
 This is better than parsing git diffs because the agent knows its own context — what decisions were made, what was deliberately skipped, what the current approach is.
@@ -197,7 +206,7 @@ Skill issue. Set your alarm for 5am.
 
 **Does this work with other agents (Gemini CLI, OpenCode, etc.)?**
 
-The handoff format is plain markdown and works with anything that reads text. The `to` command currently only launches Claude Code and Codex automatically, but the `hop capture` + `hop load` workflow works manually with any agent.
+The handoff format is plain markdown and works with anything that reads text. The `to` command launches Claude Code, Codex, and Antigravity CLI (`agy` / `antigravity`) automatically, and the `hop capture` + `hop load` workflow works manually with any agent.
 
 **Will the handoff ever be wrong?**
 

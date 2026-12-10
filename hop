@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# agent-hop — switch between Claude Code and Codex without burning your token budget
+# agent-hop — switch between Claude Code, Codex, and Antigravity (agy) without burning your token budget
 # https://github.com/mitosis-jared/agent-hop
 set -euo pipefail
 
@@ -25,11 +25,11 @@ usage() {
   cat <<EOF
 ${CYN}agent-hop${RST} v${VERSION}
 
-Switch between Claude Code and Codex without burning your token budget.
+Switch between Claude Code, Codex, and Antigravity (agy) without burning your token budget.
 The handoff is a compact summary (~300-500 tokens), not a transcript replay.
 
 ${DIM}Usage:${RST}
-  hop to <agent>          switch to agent: claude or codex
+  hop to <agent>          switch to agent: claude, codex, or agy (antigravity)
   hop capture [from]      write HANDOFF.md without switching
   hop status              show last handoff
   hop load [file]         print handoff (pipe to clipboard or paste manually)
@@ -44,7 +44,9 @@ ${DIM}Options:${RST}
 ${DIM}Examples:${RST}
   hop to codex            query Claude Code for handoff, launch Codex
   hop to claude           query Codex for handoff, launch Claude Code
+  hop to agy              capture handoff, launch Antigravity CLI (alias: antigravity)
   hop capture             write HANDOFF.md (query agent if available)
+  hop capture agy         write HANDOFF.md from Antigravity CLI
   hop capture --no-ask    write HANDOFF.md from git state only
 
 ${DIM}The problem this solves:${RST}
@@ -58,8 +60,10 @@ EOF
 detect_agents() {
   CLAUDE_AVAILABLE=false
   CODEX_AVAILABLE=false
+  AGY_AVAILABLE=false
   command -v claude &>/dev/null && CLAUDE_AVAILABLE=true || true
   command -v codex  &>/dev/null && CODEX_AVAILABLE=true || true
+  command -v agy    &>/dev/null && AGY_AVAILABLE=true || true
 }
 
 # ── Git helpers ───────────────────────────────────────────────────────────────
@@ -158,6 +162,37 @@ Max 400 tokens. No code snippets. Specific file paths are fine."
   return 1
 }
 
+# ── Ask Antigravity CLI (agy) for a compact handoff ──────────────────────────
+query_agy_for_handoff() {
+  # Uses `agy -p` (non-interactive print mode) to produce a compact handoff summary.
+
+  local prompt="Write a compact handoff summary for a coding agent continuing this project.
+
+Include:
+- What was being built / the task
+- What's done (specific, bullet list)
+- What's next (specific, priority order)
+- Blockers or important decisions
+
+Rules:
+- Maximum 400 tokens total
+- No conversation history
+- No code snippets unless a specific line reference is critical
+- Specific file paths and function names are good
+
+Format as markdown."
+
+  info "Querying Antigravity CLI for handoff summary..." >&2
+  local result
+  if result=$(cd "$PROJECT_DIR" && agy -p "$prompt" 2>/dev/null); then
+    if [[ -n "$result" && ${#result} -gt 50 ]]; then
+      echo "$result"
+      return 0
+    fi
+  fi
+  return 1
+}
+
 # ── Git-state fallback handoff ────────────────────────────────────────────────
 git_state_handoff() {
   local from_agent="${1:-unknown}"
@@ -218,6 +253,11 @@ build_handoff() {
       codex|openai-codex)
         if $CODEX_AVAILABLE; then
           agent_summary=$(query_codex_for_handoff 2>/dev/null) || true
+        fi
+        ;;
+      agy|antigravity)
+        if $AGY_AVAILABLE; then
+          agent_summary=$(query_agy_for_handoff 2>/dev/null) || true
         fi
         ;;
     esac
@@ -338,6 +378,34 @@ launch_codex() {
   exec codex $model_flag --full-auto "$prompt"
 }
 
+# ── Launch Antigravity CLI (agy) with handoff ─────────────────────────────────
+launch_agy() {
+  local dry_run="${1:-false}"
+  local model="${2:-}"
+  local handoff_path="${PROJECT_DIR}/${HANDOFF_FILE}"
+
+  $AGY_AVAILABLE || die "agy not found. Install the Antigravity CLI (agy)."
+  [[ -f "$handoff_path" ]] || die "No handoff file at ${handoff_path} — run 'hop capture' first"
+
+  local prompt
+  prompt="$(cat "$handoff_path")"
+
+  local cmd=(agy)
+  [[ -n "$model" ]] && cmd+=(--model "$model")
+
+  if [[ "$dry_run" == "true" ]]; then
+    info "[dry-run] Would run: ${cmd[*]}"
+    info "[dry-run] Handoff file: ${handoff_path} (~$(( ${#prompt} / 4 )) tokens)"
+    return
+  fi
+
+  info "Launching Antigravity CLI with handoff at ${handoff_path} (~$(( ${#prompt} / 4 )) tokens)..."
+  echo ""
+
+  cd "$PROJECT_DIR"
+  exec "${cmd[@]}"
+}
+
 # ── Switch command ────────────────────────────────────────────────────────────
 cmd_switch() {
   local target="$1"
@@ -357,8 +425,19 @@ cmd_switch() {
       [[ "$no_launch" == "true" ]] && return
       launch_codex "$dry_run" "$model"
       ;;
+    agy|antigravity)
+      local from_agent="unknown"
+      if $CLAUDE_AVAILABLE; then
+        from_agent="claude"
+      elif $CODEX_AVAILABLE; then
+        from_agent="codex"
+      fi
+      cmd_capture "$from_agent" "$no_ask"
+      [[ "$no_launch" == "true" ]] && return
+      launch_agy "$dry_run" "$model"
+      ;;
     *)
-      die "Unknown agent: ${target}. Use 'claude' or 'codex'."
+      die "Unknown agent: ${target}. Use 'claude', 'codex', or 'agy' (antigravity)."
       ;;
   esac
 }
@@ -421,7 +500,7 @@ main() {
   case "$cmd" in
     to)
       local target="${args[0]:-}"
-      [[ -z "$target" ]] && die "Usage: hop to <claude|codex>"
+      [[ -z "$target" ]] && die "Usage: hop to <claude|codex|agy>"
       cmd_switch "$target" "$dry_run" "$no_launch" "$no_ask" "$model"
       ;;
     capture)
